@@ -14,7 +14,6 @@ use edit::input::{kbmod, vk};
 use edit::tui::*;
 
 use crate::file_save::SaveTarget;
-
 use crate::localization::*;
 use crate::state::*;
 

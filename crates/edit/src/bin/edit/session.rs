@@ -162,7 +162,8 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::file_save::{SaveTarget, tests::TestDir};
+    use crate::file_save::SaveTarget;
+    use crate::file_save::tests::TestDir;
 
     #[test]
     fn restores_order_and_positions_and_skips_a_missing_file() {

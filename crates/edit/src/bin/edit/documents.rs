@@ -410,8 +410,9 @@ mod tests {
 
     #[test]
     fn save_as_refuses_destination_open_in_another_document() {
-        use crate::file_save::tests::TestDir;
         use std::fs;
+
+        use crate::file_save::tests::TestDir;
 
         let dir = TestDir::new();
         let path = dir.0.join("open.txt");
@@ -428,8 +429,9 @@ mod tests {
 
     #[test]
     fn regular_save_detects_external_change_and_keeps_edits_dirty() {
-        use crate::file_save::tests::TestDir;
         use std::fs;
+
+        use crate::file_save::tests::TestDir;
 
         let dir = TestDir::new();
         let path = dir.0.join("notes.txt");

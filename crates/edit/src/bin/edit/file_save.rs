@@ -139,6 +139,7 @@ fn publish_new(temporary: &Path, target: &Path) -> io::Result<()> {
 #[cfg(windows)]
 fn publish_new(temporary: &Path, target: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
+
     use windows_sys::Win32::Storage::FileSystem::MoveFileW;
 
     let source: Vec<_> = temporary.as_os_str().encode_wide().chain([0]).collect();
