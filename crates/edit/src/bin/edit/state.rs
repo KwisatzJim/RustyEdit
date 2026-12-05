@@ -15,6 +15,7 @@ use edit::{buffer, icu};
 
 use crate::apperr;
 use crate::documents::DocumentManager;
+use crate::file_save::SaveTarget;
 use crate::localization::*;
 
 #[repr(transparent)]
@@ -35,6 +36,9 @@ impl std::fmt::Display for FormatApperr {
             apperr::Error::Icu(icu::ICU_MISSING_ERROR) => f.write_str(loc(LocId::ErrorIcuMissing)),
             apperr::Error::Icu(ref err) => err.fmt(f),
             apperr::Error::Io(ref err) => err.fmt(f),
+            apperr::Error::ComparisonTooLarge => f.write_str(loc(LocId::CompareTooLarge)),
+            apperr::Error::FileChanged => f.write_str(loc(LocId::SaveFileChanged)),
+            apperr::Error::AlreadyOpen => f.write_str(loc(LocId::SaveFileAlreadyOpen)),
         }
     }
 }
@@ -147,9 +151,12 @@ pub struct State {
     pub file_picker_pending_dir_revision: u64, // Bumped every time `file_picker_pending_dir` changes.
     pub file_picker_pending_name: PathBuf,
     pub file_picker_entries: Option<[Vec<DisplayablePathBuf>; 3]>, // ["..", directories, files]
-    pub file_picker_overwrite_warning: Option<PathBuf>,            // The path the warning is about.
+    pub file_picker_overwrite_warning: Option<SaveTarget>,
+    pub disk_comparison: Option<crate::disk_comparison::DiskComparison>,
+    pub save_conflict: Option<Weak<buffer::TextBufferCell>>,
     pub file_picker_autocomplete: Vec<DisplayablePathBuf>,
 
+    pub find_in_files: Option<crate::find_in_files::FindInFiles>,
     pub wants_search: StateSearch,
     pub search_needle: String,
     pub search_replacement: String,
@@ -171,6 +178,7 @@ pub struct State {
     pub wants_about: bool,
     pub wants_close: bool,
     pub wants_exit: bool,
+    pub exit_session: Option<crate::session::ExitSession>,
     pub wants_goto: bool,
     pub goto_target: String,
     pub goto_invalid: bool,
@@ -182,6 +190,13 @@ pub struct State {
 }
 
 impl State {
+    pub fn close_active_document(&mut self) {
+        if let (Some(session), Some(doc)) = (&mut self.exit_session, self.documents.active()) {
+            session.remember(doc);
+        }
+        self.documents.remove_active();
+    }
+
     pub fn new() -> apperr::Result<Self> {
         Ok(Self {
             menubar_color_bg: StraightRgba::zero(),
@@ -199,8 +214,11 @@ impl State {
             file_picker_pending_name: Default::default(),
             file_picker_entries: None,
             file_picker_overwrite_warning: None,
+            disk_comparison: None,
+            save_conflict: None,
             file_picker_autocomplete: Vec::new(),
 
+            find_in_files: None,
             wants_search: StateSearch { kind: StateSearchKind::Hidden, focus: false },
             search_needle: Default::default(),
             search_replacement: Default::default(),
@@ -222,6 +240,7 @@ impl State {
             wants_about: false,
             wants_close: false,
             wants_exit: false,
+            exit_session: None,
             wants_goto: false,
             goto_target: Default::default(),
             goto_invalid: false,

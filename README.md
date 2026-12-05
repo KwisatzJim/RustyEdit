@@ -52,3 +52,9 @@ RustyEdit uses ICU for Find and Replace. Set these environment variables at buil
 - Set `EDIT_CFG_ICU_CPP_EXPORTS=true` if ICU exports symbols with a leading underscore, such as `_u_errorName`.
 - Set `EDIT_CFG_ICU_RENAMING_VERSION` to the export version if symbols have a version suffix, such as `u_errorName_76`.
 - Set `EDIT_CFG_ICU_RENAMING_AUTO_DETECT=true` to detect the suffix at runtime. Use either auto-detection or an explicit version. Auto-detection is enabled by default on Linux and other Unix targets excluding macOS when no ICU overrides are set.
+
+## Working with multiple files
+
+- **File → Restore Last Session** reopens saved files from the last nonempty session you exited with **File → Exit** or **Ctrl + Q**. It restores cursor positions and skips missing files. Untitled drafts and unsaved edits are not stored in the session file.
+- **Edit → Find in Open Files** (**F6**) searches open buffers, including unsaved edits. Enter a query and press **Enter**, then select a result to jump to the match.
+- When a save detects changes on disk, choose **Compare with Disk** for a read-only preview. Minus lines show disk contents and plus lines show editor contents. Press **Esc** to return to the save warning. The comparison supports files up to 1 MiB and shows up to 400 diff rows.

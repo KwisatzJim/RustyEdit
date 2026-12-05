@@ -1335,6 +1335,12 @@ vi = "Phiên bản: "
 zh-hans = "版本: "
 zh-hant = "版本: "
 
+[AboutDialogUpstream]
+en = "An independent fork of Microsoft Edit"
+
+[AboutDialogLicense]
+en = "Licensed under the MIT License"
+
 # Shown when the clipboard size exceeds the limit for OSC 52
 [LargeClipboardWarningLine1]
 en = "Text you copy is shared with the terminal clipboard."
@@ -2197,3 +2203,60 @@ uk = "Файл вже існує. Перезаписати?"
 vi = "Tệp đã tồn tại. Bạn có muốn ghi đè không?"
 zh-hans = "文件已存在。要覆盖它吗？"
 zh-hant = "檔案已存在。要覆寫嗎？"
+
+[SaveFileChangedTitle]
+en = "File Changed on Disk"
+
+[SaveFileChanged]
+en = "The destination changed on disk. Review the file before saving again."
+
+[SaveFileChangedReloadHint]
+en = "Reload discards your edits."
+
+[SaveFileChangedSaveAsHint]
+en = "Use Save As to save elsewhere or confirm an overwrite."
+
+[SaveReloadFromDisk]
+en = "Reload from Disk"
+
+[SaveFileAlreadyOpen]
+en = "This destination is already open in another document."
+
+[RestoreLastSession]
+en = "Restore Last Session"
+
+[FindInOpenFiles]
+en = "Find in Open Files"
+
+[FindInOpenFilesSearch]
+en = "Search"
+
+[FindInOpenFilesEmpty]
+en = "No matches in open files."
+
+[FindInOpenFilesLimited]
+en = "Showing the first 200 matches. Narrow the search to see more."
+
+[CompareWithDisk]
+en = "Compare with Disk"
+
+[CompareLegend]
+en = "- Disk    + Editor"
+
+[CompareSameText]
+en = "The decoded text is identical."
+
+[CompareUnchanged]
+en = "{count} unchanged lines"
+
+[CompareCoarse]
+en = "Large change shown as a single block."
+
+[CompareTruncated]
+en = "Some changes are omitted. This preview is limited to 400 rows."
+
+[CompareTooLarge]
+en = "Compare with Disk supports files up to 1 MiB."
+
+[SessionSaveWarning]
+en = "Could not save the session."

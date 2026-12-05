@@ -49,6 +49,12 @@ fn draw_menu_file(ctx: &mut Context, state: &mut State) {
     if ctx.menubar_menu_button(loc(LocId::FileOpenRecent), 'R', vk::NULL) {
         state.wants_open_recent = true;
     }
+    if ctx.menubar_menu_button(loc(LocId::RestoreLastSession), 'L', vk::NULL) {
+        if let Err(err) = crate::session::Session::restore(&mut state.documents) {
+            error_log_add(ctx, state, err);
+        }
+        ctx.needs_rerender();
+    }
     if state.documents.active().is_some() {
         if ctx.menubar_menu_button(loc(LocId::FileSave), 'S', kbmod::CTRL | vk::S) {
             state.wants_save = true;
@@ -163,6 +169,10 @@ fn draw_menu_edit(ctx: &mut Context, state: &mut State) {
         tb.select_all();
         ctx.needs_rerender();
     }
+    drop(tb);
+    if ctx.menubar_menu_button(loc(LocId::FindInOpenFiles), 'I', vk::F6) {
+        crate::find_in_files::open(state);
+    }
     ctx.menubar_menu_end();
 }
 
@@ -220,7 +230,11 @@ pub fn draw_dialog_about(ctx: &mut Context, state: &mut State) {
             ctx.attr_overflow(Overflow::TruncateHead);
             ctx.attr_position(Position::Center);
 
-            ctx.label("copyright", "Copyright (c) Microsoft Corporation");
+            ctx.label("upstream", loc(LocId::AboutDialogUpstream));
+            ctx.attr_overflow(Overflow::TruncateTail);
+            ctx.attr_position(Position::Center);
+
+            ctx.label("license", loc(LocId::AboutDialogLicense));
             ctx.attr_overflow(Overflow::TruncateTail);
             ctx.attr_position(Position::Center);
 

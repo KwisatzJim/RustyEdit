@@ -9,6 +9,7 @@ use edit::icu;
 use edit::input::{kbmod, vk};
 use edit::tui::*;
 
+use crate::apperr;
 use crate::localization::*;
 use crate::state::*;
 
@@ -217,8 +218,16 @@ pub fn search_execute(ctx: &mut Context, state: &mut State, action: SearchAction
 pub fn draw_handle_save(ctx: &mut Context, state: &mut State) {
     if let Some(doc) = state.documents.active_mut() {
         if doc.path.is_some() {
-            if let Err(err) = doc.save(None) {
-                error_log_add(ctx, state, err);
+            match doc.save() {
+                Ok(()) => {}
+                Err(apperr::Error::FileChanged) => {
+                    state.save_conflict = Some(Rc::downgrade(&doc.buffer));
+                    state.wants_close = false;
+                    state.wants_exit = false;
+                    state.exit_session = None;
+                    ctx.needs_rerender();
+                }
+                Err(err) => error_log_add(ctx, state, err),
             }
         } else {
             // No path? Show the file picker.
@@ -231,6 +240,81 @@ pub fn draw_handle_save(ctx: &mut Context, state: &mut State) {
     state.wants_save = false;
 }
 
+pub fn draw_save_conflict(ctx: &mut Context, state: &mut State) {
+    if let Some(comparison) = &state.disk_comparison {
+        if comparison.draw(ctx) {
+            state.disk_comparison = None;
+            ctx.needs_rerender();
+        }
+        return;
+    }
+    let Some(doc) = state.documents.active_mut().filter(|doc| {
+        state
+            .save_conflict
+            .as_ref()
+            .and_then(|buffer| buffer.upgrade())
+            .is_some_and(|buffer| Rc::ptr_eq(&buffer, &doc.buffer))
+    }) else {
+        state.save_conflict = None;
+        return;
+    };
+    let Some(path) = doc.path.as_deref() else {
+        state.save_conflict = None;
+        return;
+    };
+
+    ctx.modal_begin("save-conflict", loc(LocId::SaveFileChangedTitle));
+    ctx.block_begin("description");
+    ctx.attr_padding(Rect::three(1, 2, 1));
+    ctx.label("reload", loc(LocId::SaveFileChangedReloadHint));
+    ctx.label("save-as", loc(LocId::SaveFileChangedSaveAsHint));
+    ctx.block_end();
+    ctx.table_begin("choices");
+    ctx.inherit_focus();
+    ctx.attr_padding(Rect::three(0, 2, 1));
+    ctx.table_set_cell_gap(Size { width: 2, height: 0 });
+    ctx.table_next_row();
+    ctx.inherit_focus();
+    let cancel = ctx.button("cancel", loc(LocId::Cancel), ButtonStyle::action());
+    ctx.inherit_focus();
+    let save_as = ctx.button("save-as", loc(LocId::FileSaveAs), ButtonStyle::action());
+    ctx.inherit_focus();
+    let reload = ctx.button("reload", loc(LocId::SaveReloadFromDisk), ButtonStyle::action());
+    ctx.inherit_focus();
+    let compare = ctx.button("compare", loc(LocId::CompareWithDisk), ButtonStyle::action());
+    ctx.table_end();
+    let dismissed = ctx.modal_end();
+
+    if compare {
+        let result = crate::disk_comparison::DiskComparison::new(
+            path,
+            &doc.buffer.borrow(),
+            doc.disk_encoding,
+        );
+        match result {
+            Ok(comparison) => state.disk_comparison = Some(comparison),
+            Err(err) => error_log_add(ctx, state, err),
+        }
+        ctx.needs_rerender();
+    } else if reload {
+        if let Err(err) = doc.reread(None) {
+            error_log_add(ctx, state, err);
+        }
+    } else if save_as {
+        state.file_picker_pending_dir =
+            DisplayablePathBuf::from_path(path.parent().unwrap_or(path).to_owned());
+        state.file_picker_pending_name = path.file_name().unwrap_or_default().into();
+        state.file_picker_pending_dir_revision =
+            state.file_picker_pending_dir_revision.wrapping_add(1);
+        state.file_picker_entries = None;
+        state.wants_file_picker = StateFilePicker::SaveAs;
+    }
+    if reload || save_as || cancel || dismissed {
+        state.save_conflict = None;
+        ctx.needs_rerender();
+    }
+}
+
 pub fn draw_handle_wants_close(ctx: &mut Context, state: &mut State) {
     let Some(doc) = state.documents.active() else {
         state.wants_close = false;
@@ -238,7 +322,7 @@ pub fn draw_handle_wants_close(ctx: &mut Context, state: &mut State) {
     };
 
     if !doc.buffer.borrow().is_dirty() {
-        state.documents.remove_active();
+        state.close_active_document();
         state.wants_close = false;
         ctx.needs_rerender();
         return;
@@ -315,11 +399,12 @@ pub fn draw_handle_wants_close(ctx: &mut Context, state: &mut State) {
             state.wants_save = true;
         }
         Action::Discard => {
-            state.documents.remove_active();
+            state.close_active_document();
             state.wants_close = false;
         }
         Action::Cancel => {
             state.wants_exit = false;
+            state.exit_session = None;
             state.wants_close = false;
         }
     }

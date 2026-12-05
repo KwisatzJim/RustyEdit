@@ -2,13 +2,17 @@
 // Licensed under the MIT License.
 
 mod apperr;
+mod disk_comparison;
 mod documents;
 mod draw_editor;
 mod draw_filepicker;
 mod draw_menubar;
 mod draw_statusbar;
+mod file_save;
+mod find_in_files;
 mod localization;
 mod recent_files;
+mod session;
 mod settings;
 mod state;
 
@@ -29,7 +33,7 @@ use edit::oklab::StraightRgba;
 use edit::tui::*;
 use edit::unicode::sanitize_control_chars;
 use edit::vt::{self, Token};
-use edit::{base64, path, sys, unicode};
+use edit::{base64, sys, unicode};
 use localization::*;
 use state::*;
 
@@ -94,7 +98,7 @@ fn run() -> apperr::Result<()> {
     let initial_size = sys::switch_modes()?;
     tui.set_size(initial_size);
 
-    let _restore = setup_terminal(&mut tui, &mut state, &mut vt_parser);
+    let restore_modes = setup_terminal(&mut tui, &mut state, &mut vt_parser);
 
     state.menubar_color_bg = tui.indexed(IndexedColor::Background).oklab_blend(tui.indexed_alpha(
         IndexedColor::Foreground,
@@ -237,6 +241,18 @@ fn run() -> apperr::Result<()> {
         }
     }
 
+    drop(restore_modes);
+    if let Some(session) = state.exit_session
+        && let Err(err) = session.save()
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "{} {}",
+            loc(LocId::SessionSaveWarning),
+            FormatApperr::from(err),
+        );
+    }
     Ok(())
 }
 
@@ -283,7 +299,6 @@ fn handle_args(state: &mut State) -> apperr::Result<bool> {
         };
 
         let p = cwd.join(arg);
-        let p = path::normalize(&p);
         if p.is_dir() {
             state.wants_file_picker = StateFilePicker::Open;
             dir = Some(p);
@@ -363,6 +378,9 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
     if state.wants_save {
         draw_handle_save(ctx, state);
     }
+    if state.save_conflict.is_some() {
+        draw_save_conflict(ctx, state);
+    }
     if state.wants_language_picker {
         draw_dialog_language_change(ctx, state);
     }
@@ -371,6 +389,9 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
     }
     if state.wants_go_to_file {
         draw_go_to_file(ctx, state);
+    }
+    if state.find_in_files.is_some() {
+        find_in_files::draw(ctx, state);
     }
     if state.wants_open_recent {
         draw_open_recent(ctx, state);
@@ -404,6 +425,8 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
             state.wants_exit = true;
         } else if key == kbmod::CTRL | vk::G {
             state.wants_goto = true;
+        } else if key == vk::F6 {
+            find_in_files::open(state);
         } else if key == kbmod::CTRL | vk::F && state.wants_search.kind != StateSearchKind::Disabled
         {
             state.wants_search.kind = StateSearchKind::Search;
@@ -425,12 +448,15 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
 }
 
 fn draw_handle_wants_exit(_ctx: &mut Context, state: &mut State) {
+    if state.exit_session.is_none() {
+        state.exit_session = Some(session::ExitSession::capture(&state.documents));
+    }
     while let Some(doc) = state.documents.active() {
         if doc.buffer.borrow().is_dirty() {
             state.wants_close = true;
             return;
         }
-        state.documents.remove_active();
+        state.close_active_document();
     }
 
     if state.documents.len() == 0 {

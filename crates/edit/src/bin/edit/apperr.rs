@@ -9,6 +9,9 @@ use edit::{buffer, icu};
 pub enum Error {
     SettingsInvalid(&'static str),
     Io(io::Error),
+    FileChanged,
+    ComparisonTooLarge,
+    AlreadyOpen,
     Icu(icu::Error),
 }
 

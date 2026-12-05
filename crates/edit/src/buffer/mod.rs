@@ -26,7 +26,7 @@ mod navigation;
 use std::borrow::Cow;
 use std::cell::UnsafeCell;
 use std::fs::File;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 use std::mem::{self, MaybeUninit};
 use std::ops::Range;
 use std::rc::Rc;
@@ -243,6 +243,12 @@ struct ActiveEditGroupInfo {
 pub enum CursorMovement {
     Grapheme,
     Word,
+}
+
+pub struct SearchMatch {
+    pub range: Range<usize>,
+    pub line: CoordType,
+    pub preview: String,
 }
 
 /// See [`TextBuffer::move_selected_lines`].
@@ -712,6 +718,17 @@ impl TextBuffer {
 
     /// Reads a file from disk into the text buffer, detecting encoding and BOM.
     pub fn read_file(&mut self, file: &mut File, encoding: Option<&'static str>) -> IoResult<()> {
+        let size = file.metadata().ok().and_then(|m| m.len().try_into().ok()).unwrap_or(0);
+        self.read_from(file, encoding, size)
+    }
+
+    /// Decodes text from a reader. The byte count is a preallocation hint.
+    pub fn read_from(
+        &mut self,
+        file: &mut impl io::Read,
+        encoding: Option<&'static str>,
+        size: usize,
+    ) -> IoResult<()> {
         let scratch = scratch_arena(None);
         let buf = scratch.alloc_uninit_array();
         let mut first_chunk_len = 0;
@@ -726,23 +743,25 @@ impl TextBuffer {
             first_chunk_len += read;
         }
 
-        if let Some(encoding) = encoding {
-            self.encoding = encoding;
-        } else {
-            let bom = detect_bom(unsafe { buf[..first_chunk_len].assume_init_ref() });
-            self.encoding = bom.unwrap_or("UTF-8");
-        }
+        let encoding = encoding.unwrap_or_else(|| {
+            detect_bom(unsafe { buf[..first_chunk_len].assume_init_ref() }).unwrap_or("UTF-8")
+        });
 
-        // TODO: Since reading the file can fail, we should ensure that we also reset the cursor here.
-        // I don't do it, so that `recalc_after_content_swap()` works.
-        self.buffer.clear();
-
+        let staging = self.buffer.empty_like()?;
+        let previous_buffer = std::mem::replace(&mut self.buffer, staging);
+        let previous_encoding = std::mem::replace(&mut self.encoding, encoding);
         let done = read == 0;
-        if self.encoding == "UTF-8" {
-            self.read_file_as_utf8(file, buf, first_chunk_len, done)?;
+        let result = if self.encoding == "UTF-8" {
+            self.read_file_as_utf8(file, buf, first_chunk_len, done, size).map_err(IoError::from)
         } else {
-            self.read_file_with_icu(file, buf, first_chunk_len, done)?;
+            self.read_file_with_icu(file, buf, first_chunk_len, done)
+        };
+        if let Err(err) = result {
+            self.buffer = previous_buffer;
+            self.encoding = previous_encoding;
+            return Err(err);
         }
+        self.search = None;
 
         // Figure out
         // * the logical line count
@@ -858,24 +877,15 @@ impl TextBuffer {
 
     fn read_file_as_utf8(
         &mut self,
-        file: &mut File,
+        file: &mut impl io::Read,
         buf: &mut [MaybeUninit<u8>; 4 * KIBI],
         first_chunk_len: usize,
         done: bool,
+        file_len: usize,
     ) -> io::Result<()> {
-        // Get the length of the file. 0 = not a file.
-        let file_len = if done {
-            // But if the first 4KiB read already contains the entire file, we won't need
-            // the file length below (we early return). The value here doesn't matter.
-            0
-        } else {
-            // We can't acquire the length on pipes, for instance.
-            file.metadata().ok().and_then(|m| m.len().try_into().ok()).unwrap_or(0)
-        };
-
         // If we have a file length, reserve enough space for it.
         // The call is a no-op for small files (currently <4GiB).
-        if file_len > 0 {
+        if !done && file_len > 0 {
             self.buffer.try_reserve(file_len);
         }
 
@@ -899,7 +909,10 @@ impl TextBuffer {
                 // * Read the file until the end
                 // * And if we're still reading at that point, read in 4KiB chunks (e.g. if someone wrote
                 //   to the file concurrently; typically this won't happen, so the chunk size is small).
-                file_len.checked_sub(self.text_length()).unwrap_or(4 * KIBI)
+                file_len
+                    .checked_sub(self.text_length())
+                    .filter(|&size| size > 0)
+                    .unwrap_or(4 * KIBI)
             } else {
                 // For pipes, sockets, etc., read in 128KiB chunks, because anything smaller has poor perf.
                 128 * KIBI
@@ -923,7 +936,7 @@ impl TextBuffer {
 
     fn read_file_with_icu(
         &mut self,
-        file: &mut File,
+        file: &mut impl io::Read,
         buf: &mut [MaybeUninit<u8>; 4 * KIBI],
         first_chunk_len: usize,
         mut done: bool,
@@ -987,6 +1000,13 @@ impl TextBuffer {
 
     /// Writes the text buffer contents to a file, handling BOM and encoding.
     pub fn write_file(&mut self, file: &mut File) -> IoResult<()> {
+        self.write_file_contents(file)?;
+        self.mark_as_clean();
+        Ok(())
+    }
+
+    /// Writes the document while leaving its save state to the caller.
+    pub fn write_file_contents(&self, file: &mut File) -> IoResult<()> {
         let utf8 = self.encoding.starts_with("UTF-8");
         let bom = self.encoding == "UTF-8 BOM"
             || self.encoding.starts_with("UTF-16")
@@ -1057,9 +1077,7 @@ impl TextBuffer {
             }
         }
 
-        writer.flush()?;
-        self.mark_as_clean();
-        Ok(())
+        writer.flush()
     }
 
     /// Returns the current selection.
@@ -1152,6 +1170,50 @@ impl TextBuffer {
         let had_selection = self.selection.is_some();
         self.set_selection(None);
         had_selection
+    }
+
+    /// Searches from the start of this document without changing its view or selection.
+    pub fn search_matches(
+        &self,
+        pattern: &str,
+        options: SearchOptions,
+        limit: usize,
+    ) -> icu::Result<Vec<SearchMatch>> {
+        let mut matches = Vec::new();
+        let mut search = self.find_construct_search(pattern, options)?;
+        let mut cursor = Cursor::default();
+        while matches.len() < limit {
+            let Some(range) = search.regex.next()? else { break };
+            cursor = self.cursor_move_to_offset_internal(cursor, range.start);
+            let line_start = self.goto_line_start(cursor, cursor.logical_pos.y).offset;
+            let start = self
+                .cursor_move_to_offset_internal(
+                    cursor,
+                    range.start.saturating_sub(45).max(line_start),
+                )
+                .offset;
+            let mut preview = Vec::new();
+            while preview.len() < 160 {
+                let chunk = self.read_forward(start + preview.len());
+                if chunk.is_empty() {
+                    break;
+                }
+                let end = chunk.len().min(160 - preview.len());
+                let eol = chunk[..end].iter().position(|&byte| byte == b'\n');
+                preview.extend_from_slice(&chunk[..eol.unwrap_or(end)]);
+                if eol.is_some() {
+                    break;
+                }
+            }
+            let preview = String::from_utf8_lossy(unicode::strip_newline(&preview))
+                .replace(|ch: char| ch.is_control(), " ");
+            matches.push(SearchMatch {
+                range,
+                line: cursor.logical_pos.y.saturating_add(1),
+                preview,
+            });
+        }
+        Ok(matches)
     }
 
     /// Find the next occurrence of the given `pattern` and select it.
@@ -3320,7 +3382,8 @@ pub enum Bom {
 
 const BOM_MAX_LEN: usize = 4;
 
-fn detect_bom(bytes: &[u8]) -> Option<&'static str> {
+/// Returns the decoder indicated by the leading byte-order mark, when present.
+pub fn detect_bom(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 4 {
         if bytes.starts_with(b"\xFF\xFE\x00\x00") {
             return Some("UTF-32LE");
@@ -4180,6 +4243,42 @@ mod tests {
         buf.redo();
         assert!(!buf.is_crlf());
         assert_eq!(buffer_write_file_bytes(&mut buf), b"a\nb\n");
+    }
+
+    #[test]
+    fn read_only_search_matches_use_document_positions() {
+        icu::init().unwrap();
+        let mut buf = prep_buffer("zero\nFóó and fóó\nend");
+        buf.cursor_move_to_logical(Point { x: 0, y: 2 });
+        buf.select_line();
+        let before = buffer_state(&buf);
+        let matches = buf.search_matches("fóó", Default::default(), 2).unwrap();
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches[0].line, 2);
+        assert_eq!(matches[0].range, 5..10);
+        assert_eq!(matches[1].line, 2);
+        assert_eq!(matches[1].preview, "Fóó and fóó");
+        assert_eq!(buffer_state(&buf), before);
+        assert!(!buf.is_dirty());
+    }
+
+    #[test]
+    fn failed_decode_preserves_text_selection_and_undo() {
+        let mut buf = prep_buffer("original");
+        buf.write_raw(b" unsaved");
+        buf.select_all();
+        let before = buffer_state(&buf);
+        let encoding = buf.encoding();
+
+        let mut file = memfd().unwrap();
+        file.write_all(b"replacement contents").unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        assert!(buf.read_file(&mut file, Some("invalid-test-encoding")).is_err());
+        assert_eq!(buffer_state(&buf), before);
+        assert_eq!(buf.encoding(), encoding);
+        assert!(buf.is_dirty());
+        buf.undo();
+        assert_eq!(buffer_stored_bytes(&buf), b"original");
     }
 
     #[test]

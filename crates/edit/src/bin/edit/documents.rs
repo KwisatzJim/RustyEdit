@@ -3,15 +3,15 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::{fs, io};
 
 use edit::buffer::{RcTextBuffer, TextBuffer};
 use edit::helpers::{CoordType, Point};
 use edit::lsh::{FILE_ASSOCIATIONS, Language, process_file_associations};
-use edit::{path, sys};
 
 use crate::apperr;
+use crate::file_save::{FileVersion, SaveTarget, resolve_target};
 use crate::recent_files::RecentFiles;
 use crate::settings::Settings;
 use crate::state::DisplayablePathBuf;
@@ -21,45 +21,49 @@ pub struct Document {
     pub path: Option<PathBuf>,
     pub dir: Option<DisplayablePathBuf>,
     pub filename: String,
-    pub file_id: Option<sys::FileId>,
+    file_version: Option<FileVersion>,
+    pub disk_encoding: &'static str,
     pub new_file_counter: usize,
     pub language_override: Option<Option<&'static Language>>,
 }
 
 impl Document {
-    pub fn save(&mut self, new_path: Option<PathBuf>) -> apperr::Result<()> {
-        let path = new_path.as_deref().unwrap_or_else(|| self.path.as_ref().unwrap().as_path());
-        let mut file = DocumentManager::open_for_writing(path)?;
+    pub fn saved_path(&self) -> Option<&Path> {
+        self.file_version.as_ref()?;
+        self.path.as_deref()
+    }
 
-        {
-            let mut tb = self.buffer.borrow_mut();
-            tb.write_file(&mut file)?;
+    pub fn save(&mut self) -> apperr::Result<()> {
+        let path = self.path.as_deref().expect("Save requires a document path");
+        let target = SaveTarget::inspect(path)?;
+        if target.version != self.file_version {
+            return Err(apperr::Error::FileChanged);
         }
+        self.save_to(target)
+    }
 
-        if let Ok(id) = sys::file_id(None, path) {
-            self.file_id = Some(id);
+    fn save_to(&mut self, target: SaveTarget) -> apperr::Result<()> {
+        let mut tb = self.buffer.borrow_mut();
+        let version = target.write(|file| Ok(tb.write_file_contents(file)?))?;
+        tb.mark_as_clean();
+        self.disk_encoding = tb.encoding();
+        drop(tb);
+
+        self.file_version = Some(version);
+        if self.path.as_ref() != Some(&target.path) {
+            self.set_path(target.path);
         }
-
-        if let Some(path) = new_path {
-            self.set_path(path);
-        }
-
         Ok(())
     }
 
     pub fn reread(&mut self, encoding: Option<&'static str>) -> apperr::Result<()> {
-        let path = self.path.as_ref().unwrap().as_path();
-        let mut file = DocumentManager::open_for_reading(path)?;
-
-        {
-            let mut tb = self.buffer.borrow_mut();
-            tb.read_file(&mut file, encoding)?;
-        }
-
-        if let Ok(id) = sys::file_id(None, path) {
-            self.file_id = Some(id);
-        }
-
+        let path = self.path.as_deref().expect("Reopen requires a document path");
+        let mut file = File::open(path)?;
+        let version = FileVersion::from_open_file(&file, path)?;
+        let mut buffer = self.buffer.borrow_mut();
+        buffer.read_file(&mut file, encoding)?;
+        self.disk_encoding = buffer.encoding();
+        self.file_version = Some(version);
         Ok(())
     }
 
@@ -134,6 +138,10 @@ impl DocumentManager {
         self.list.len()
     }
 
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Document> {
+        self.list.iter()
+    }
+
     #[inline]
     pub fn active(&self) -> Option<&Document> {
         self.list.last()
@@ -187,7 +195,8 @@ impl DocumentManager {
             path: None,
             dir: Default::default(),
             filename: Default::default(),
-            file_id: None,
+            file_version: None,
+            disk_encoding: "UTF-8",
             new_file_counter: 0,
             language_override: None,
         };
@@ -210,58 +219,77 @@ impl DocumentManager {
     }
 
     pub fn add_file_path(&mut self, path: &Path) -> apperr::Result<&mut Document> {
-        self.add_file(path, true)
+        self.add_file(path, true, true)
     }
 
     pub fn reopen_recent(&mut self, path: &Path) -> apperr::Result<&mut Document> {
-        self.add_file(path, false)
+        self.add_file(path, false, true)
     }
 
-    fn add_file(&mut self, path: &Path, allow_new: bool) -> apperr::Result<&mut Document> {
-        let path = path::normalize(path);
+    pub fn restore_file(&mut self, path: &Path) -> apperr::Result<&mut Document> {
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(io::Error::other("The session path is not a regular file").into());
+        }
+        self.add_file(path, false, false)
+    }
 
-        let mut file = match File::open(&path) {
+    fn add_file(
+        &mut self,
+        path: &Path,
+        allow_new: bool,
+        remember: bool,
+    ) -> apperr::Result<&mut Document> {
+        let mut file = match File::open(path) {
             Ok(file) => Some(file),
             Err(err) if allow_new && err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(err.into()),
         };
 
-        let file_id = if file.is_some() { Some(sys::file_id(file.as_ref(), &path)?) } else { None };
-
-        // Check if the file is already open.
-        if file_id.is_some()
-            && (self.active().is_some_and(|doc| doc.file_id == file_id)
-                || self.update_active(|doc| doc.file_id == file_id))
-        {
-            self.remember_opened_file(&path);
+        let file_version =
+            file.as_ref().map(|file| FileVersion::from_open_file(file, path)).transpose()?;
+        let resolved = resolve_target(path).ok();
+        let matches = |doc: &Document| {
+            file_version.as_ref().is_some_and(|version| {
+                doc.file_version.as_ref().is_some_and(|open| open.id == version.id)
+            }) || doc.path.as_deref() == Some(path)
+                || resolved.as_ref().is_some_and(|resolved| {
+                    doc.path.as_deref().and_then(|path| resolve_target(path).ok()).as_ref()
+                        == Some(resolved)
+                })
+        };
+        if self.active().is_some_and(matches) || self.update_active(matches) {
+            if remember && file.is_some() {
+                self.remember_opened_file(path);
+            }
             return Ok(self.active_mut().unwrap());
         }
 
         let buffer = Self::create_buffer()?;
-        {
+        let disk_encoding = {
+            let mut tb = buffer.borrow_mut();
             if let Some(file) = &mut file {
-                let mut tb = buffer.borrow_mut();
                 tb.read_file(file, None)?;
             }
-        }
+            tb.encoding()
+        };
 
         let mut doc = Document {
             buffer,
             path: None,
             dir: None,
             filename: Default::default(),
-            file_id,
+            file_version,
+            disk_encoding,
             new_file_counter: 0,
             language_override: None,
         };
-        if file.is_some() {
-            self.remember_opened_file(&path);
+        if remember && file.is_some() {
+            self.remember_opened_file(path);
         }
-        doc.set_path(path);
+        doc.set_path(path.to_owned());
 
         if let Some(active) = self.active()
             && active.path.is_none()
-            && active.file_id.is_none()
             && !active.buffer.borrow().is_dirty()
         {
             // If the current document is a pristine Untitled document with no
@@ -286,22 +314,21 @@ impl DocumentManager {
         }
     }
 
-    pub fn open_for_reading(path: &Path) -> apperr::Result<File> {
-        File::open(path).map_err(apperr::Error::from)
-    }
-
-    pub fn open_for_writing(path: &Path) -> apperr::Result<File> {
-        // Error handling for directory creation and file writing
-
-        // It is worth doing an existence check because it is significantly
-        // faster than calling mkdir() and letting it fail (at least on Windows).
-        if let Some(parent) = path.parent()
-            && !parent.exists()
-        {
-            fs::create_dir_all(parent)?;
+    pub fn save_as(&mut self, target: SaveTarget) -> apperr::Result<()> {
+        let Some((active, others)) = self.list.split_last_mut() else {
+            return Ok(());
+        };
+        if others.iter().any(|doc| {
+            doc.path.as_ref() == Some(&target.path)
+                || doc.path.as_deref().and_then(|path| resolve_target(path).ok()).as_ref()
+                    == Some(&target.resolved)
+                || target.version.as_ref().is_some_and(|version| {
+                    doc.file_version.as_ref().is_some_and(|open| open.id == version.id)
+                })
+        }) {
+            return Err(apperr::Error::AlreadyOpen);
         }
-
-        File::create(path).map_err(apperr::Error::from)
+        active.save_to(target)
     }
 
     fn create_buffer() -> apperr::Result<RcTextBuffer> {
@@ -380,6 +407,45 @@ pub fn parse_filename_goto(path: &Path) -> (&Path, Option<Point>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_as_refuses_destination_open_in_another_document() {
+        use crate::file_save::tests::TestDir;
+        use std::fs;
+
+        let dir = TestDir::new();
+        let path = dir.0.join("open.txt");
+        fs::write(&path, b"other document").unwrap();
+
+        let mut manager = DocumentManager::default();
+        manager.add_untitled().unwrap().path = Some(path.clone());
+        manager.add_untitled().unwrap();
+        let result = manager.save_as(SaveTarget::inspect(&path).unwrap());
+        assert!(matches!(result, Err(apperr::Error::AlreadyOpen)));
+        assert_eq!(fs::read(&path).unwrap(), b"other document");
+        assert!(manager.active().unwrap().path.is_none());
+    }
+
+    #[test]
+    fn regular_save_detects_external_change_and_keeps_edits_dirty() {
+        use crate::file_save::tests::TestDir;
+        use std::fs;
+
+        let dir = TestDir::new();
+        let path = dir.0.join("notes.txt");
+        let mut manager = DocumentManager::default();
+        let doc = manager.add_untitled().unwrap();
+        doc.buffer.borrow_mut().write_raw(b"first save");
+        doc.save_to(SaveTarget::inspect(&path).unwrap()).unwrap();
+        doc.buffer.borrow_mut().write_raw(b"second save");
+        doc.save().unwrap();
+
+        fs::write(&path, b"external changes").unwrap();
+        doc.buffer.borrow_mut().write_raw(b"unsaved edit");
+        assert!(matches!(doc.save(), Err(apperr::Error::FileChanged)));
+        assert!(doc.buffer.borrow().is_dirty());
+        assert_eq!(fs::read(&path).unwrap(), b"external changes");
+    }
 
     #[test]
     fn test_parse_last_numbers() {

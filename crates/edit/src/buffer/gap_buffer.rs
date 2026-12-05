@@ -282,6 +282,10 @@ impl GapBuffer {
         self.commit_gap(len);
     }
 
+    pub(super) fn empty_like(&self) -> io::Result<Self> {
+        Self::new(matches!(self.buffer, BackingBuffer::Vec(_)))
+    }
+
     pub fn clear(&mut self) {
         self.gap_off = 0;
         self.gap_len += self.text_length;

@@ -9,9 +9,11 @@ use edit::arena::scratch_arena;
 use edit::collections::BVec;
 use edit::framebuffer::IndexedColor;
 use edit::helpers::*;
+use edit::icu;
 use edit::input::{kbmod, vk};
 use edit::tui::*;
-use edit::{icu, path};
+
+use crate::file_save::SaveTarget;
 
 use crate::localization::*;
 use crate::state::*;
@@ -180,18 +182,23 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
 
         if activated {
             doit = draw_file_picker_update_path(state);
-
-            // Check if the file already exists and show an overwrite warning in that case.
-            if state.wants_file_picker != StateFilePicker::Open
-                && let Some(path) = doit.as_deref()
-                && path.exists()
-            {
-                state.file_picker_overwrite_warning = doit.take();
-            }
         }
     }
     if ctx.modal_end() {
         done = true;
+    }
+
+    let mut save_target = None;
+    if state.wants_file_picker != StateFilePicker::Open
+        && let Some(path) = doit.take()
+    {
+        match SaveTarget::inspect(&path) {
+            Ok(target) if target.version.is_some() => {
+                state.file_picker_overwrite_warning = Some(target);
+            }
+            Ok(target) => save_target = Some(target),
+            Err(err) => error_log_add(ctx, state, err),
+        }
     }
 
     if state.file_picker_overwrite_warning.is_some() {
@@ -242,25 +249,22 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
         }
 
         if save {
-            doit = state.file_picker_overwrite_warning.take();
+            save_target = state.file_picker_overwrite_warning.take();
         }
     }
 
-    if let Some(path) = doit {
-        let res = if state.wants_file_picker == StateFilePicker::Open {
-            state.documents.add_file_path(&path).map(|_| ())
-        } else if let Some(doc) = state.documents.active_mut() {
-            doc.save(Some(path))
-        } else {
-            Ok(())
-        };
-        match res {
-            Ok(..) => {
-                ctx.needs_rerender();
-                done = true;
-            }
-            Err(err) => error_log_add(ctx, state, err),
+    let result = if let Some(path) = doit {
+        Some(state.documents.add_file_path(&path).map(|_| ()))
+    } else {
+        save_target.map(|target| state.documents.save_as(target))
+    };
+    match result {
+        Some(Ok(())) => {
+            ctx.needs_rerender();
+            done = true;
         }
+        Some(Err(err)) => error_log_add(ctx, state, err),
+        None => {}
     }
 
     if done {
@@ -276,29 +280,30 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
 fn draw_file_picker_update_path(state: &mut State) -> Option<PathBuf> {
     let old_path = state.file_picker_pending_dir.as_path();
     let path = old_path.join(&state.file_picker_pending_name);
-    let path = path::normalize(&path);
 
     let (dir, name) = if path.is_dir() {
-        // If the current path is C:\ and the user selects "..", we want to
-        // navigate to the drive picker. Since `path::normalize` will turn C:\.. into C:\,
-        // we can detect this by checking if the length of the path didn't change.
+        // Resolve directory navigation through the filesystem so ".." also
+        // works when the current path goes through a symbolic link.
+        let going_up = state.file_picker_pending_name == Path::new("..");
+        let resolved = going_up.then(|| fs::canonicalize(&path).ok()).flatten();
         let dir = if cfg!(windows)
-            && state.file_picker_pending_name == Path::new("..")
-            // It's unnecessary to check the contents of the paths.
-            && old_path.as_os_str().len() == path.as_os_str().len()
+            && resolved
+                .as_ref()
+                .is_some_and(|dir| fs::canonicalize(old_path).is_ok_and(|old| old == *dir))
         {
             Path::new("")
         } else {
-            path.as_path()
+            resolved.as_deref().unwrap_or(&path)
         };
+        let dir = dir.to_owned();
         (dir, PathBuf::new())
     } else {
         let dir = path.parent().unwrap_or(&path);
         let name = path.file_name().map_or(Default::default(), |s| s.into());
-        (dir, name)
+        (dir.to_owned(), name)
     };
     if dir != state.file_picker_pending_dir.as_path() {
-        state.file_picker_pending_dir = DisplayablePathBuf::from_path(dir.to_path_buf());
+        state.file_picker_pending_dir = DisplayablePathBuf::from_path(dir);
         state.file_picker_pending_dir_revision =
             state.file_picker_pending_dir_revision.wrapping_add(1);
         state.file_picker_entries = None;

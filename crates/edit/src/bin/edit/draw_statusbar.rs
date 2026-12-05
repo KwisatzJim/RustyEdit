@@ -324,7 +324,7 @@ pub fn draw_dialog_encoding_change(ctx: &mut Context, state: &mut State) {
         if reopen && doc.path.is_some() {
             let mut res = Ok(());
             if doc.buffer.borrow().is_dirty() {
-                res = doc.save(None);
+                res = doc.save();
             }
             if res.is_ok() {
                 res = doc.reread(Some(encoding));

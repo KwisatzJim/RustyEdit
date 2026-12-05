@@ -1,6 +1,6 @@
 name: rustyedit
 base: core24
-version: "2.0.0"
+version: "2.1.0"
 summary: A modern terminal text editor
 description: |
   RustyEdit is an independent fork of Microsoft Edit, inspired by the classic

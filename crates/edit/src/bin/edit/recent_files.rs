@@ -61,24 +61,24 @@ impl RecentFiles {
 
 // NUL separates paths without reserving any characters that filenames can contain.
 #[cfg(unix)]
-fn decode_paths(bytes: &[u8]) -> impl Iterator<Item = OsString> + '_ {
+pub(crate) fn decode_paths(bytes: &[u8], limit: usize) -> impl Iterator<Item = OsString> + '_ {
     use std::os::unix::ffi::OsStringExt;
-    bytes.split(|&byte| byte == 0).map(|part| OsString::from_vec(part.to_vec()))
+    bytes.split(|&byte| byte == 0).take(limit).map(|part| OsString::from_vec(part.to_vec()))
 }
 
 #[cfg(windows)]
-fn decode_paths(bytes: &[u8]) -> impl Iterator<Item = OsString> {
+pub(crate) fn decode_paths(bytes: &[u8], limit: usize) -> impl Iterator<Item = OsString> {
     use std::os::windows::ffi::OsStringExt;
     let (pairs, _) = bytes.as_chunks::<2>();
     let units: Vec<_> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
     let paths: Vec<_> =
-        units.split(|&unit| unit == 0).take(LIMIT).map(OsString::from_wide).collect();
+        units.split(|&unit| unit == 0).take(limit).map(OsString::from_wide).collect();
     paths.into_iter()
 }
 
 fn read_paths(storage: &Path) -> io::Result<Vec<PathBuf>> {
     let bytes = fs::read(storage)?;
-    Ok(decode_paths(&bytes)
+    Ok(decode_paths(&bytes, if cfg!(windows) { LIMIT } else { usize::MAX })
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .take(LIMIT)
@@ -95,6 +95,20 @@ fn lock_storage(storage: &Path) -> io::Result<File> {
 }
 
 fn write_paths(storage: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    replace_private_storage(storage, |file| {
+        paths.iter().try_for_each(|path| write_path(file, path))
+    })
+}
+
+pub(crate) fn write_private_storage(storage: &Path, contents: &[u8]) -> io::Result<()> {
+    let _lock = lock_storage(storage)?;
+    replace_private_storage(storage, |file| file.write_all(contents))
+}
+
+fn replace_private_storage(
+    storage: &Path,
+    write_contents: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let temporary = storage.with_extension("tmp");
     // Only the lock holder uses this file, including cleanup after an interrupted write.
     match fs::remove_file(&temporary) {
@@ -110,7 +124,7 @@ fn write_paths(storage: &Path, paths: &[PathBuf]) -> io::Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(&temporary)?;
-    let result = paths.iter().try_for_each(|path| write_path(&mut file, path));
+    let result = write_contents(&mut file);
     drop(file);
     let result = result.and_then(|()| fs::rename(&temporary, storage));
     if result.is_err() {
@@ -120,14 +134,14 @@ fn write_paths(storage: &Path, paths: &[PathBuf]) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn write_path(file: &mut fs::File, path: &Path) -> io::Result<()> {
+pub(crate) fn write_path(file: &mut impl Write, path: &Path) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     file.write_all(path.as_os_str().as_bytes())?;
     file.write_all(&[0])
 }
 
 #[cfg(windows)]
-fn write_path(file: &mut fs::File, path: &Path) -> io::Result<()> {
+pub(crate) fn write_path(file: &mut impl Write, path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let bytes: Vec<_> =
         path.as_os_str().encode_wide().chain([0]).flat_map(u16::to_le_bytes).collect();
